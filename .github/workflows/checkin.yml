@@ -1,0 +1,57 @@
+name: 52pojie 每日签到
+
+# UTC 1/5/7 = 北京时间 09:00 / 13:00 / 15:00
+"on":
+  schedule:
+    - cron: "0 1,5,7 * * *"
+  workflow_dispatch:
+
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # execjs 需要 JS 运行时；Linux 上走 Node
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 安装 Python 依赖
+        run: pip install -r requirements.txt
+
+      - name: 执行签到
+        env:
+          HTVC_2132_AUTH: ${{ secrets.POJIE_AUTH }}
+          HTVC_2132_SALTKEY: ${{ secrets.POJIE_SALTKEY }}
+        run: python sign_52pojie.py
+
+      # 沿用「仅失败时推送」策略，成功/已签到不打扰
+      - name: 失败时微信推送
+        if: failure()
+        env:
+          WECHAT_WEBHOOK: ${{ secrets.WECHAT_WEBHOOK }}
+        run: |
+          if [ -z "$WECHAT_WEBHOOK" ]; then
+            echo "未配置 WECHAT_WEBHOOK，跳过推送"
+            exit 0
+          fi
+          python - <<'PY'
+          import json, os, urllib.request
+          url = os.environ["WECHAT_WEBHOOK"]
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          run_id = os.environ.get("GITHUB_RUN_ID", "")
+          text = (
+              "⚠️ 52pojie 签到失败\n"
+              f"请检查 Cookie secrets（POJIE_AUTH / POJIE_SALTKEY）。\n"
+              f"日志: https://github.com/{repo}/actions/runs/{run_id}"
+          )
+          data = json.dumps({"msgtype": "text", "text": {"content": text}}).encode()
+          req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=10) as resp:
+              print(resp.read().decode())
+          PY
