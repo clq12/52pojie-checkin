@@ -162,42 +162,107 @@ class Checker:
         self.messages.append(text)
         LOG.info(text)
 
-    def _get(self, url):
+    def _get(self, url, headers=None):
         return self.session.get(
-            url, headers=HEADERS, cookies=self.cookies,
+            url, headers=headers or HEADERS, cookies=self.cookies,
             proxies=self.proxies, verify=False, timeout=30,
         )
 
-    def _post(self, url, data):
+    def _post(self, url, data, headers=None):
         return self.session.post(
-            url, headers=HEADERS, cookies=self.cookies,
+            url, headers=headers or HEADERS, cookies=self.cookies,
             proxies=self.proxies, data=data, verify=False, timeout=30,
         )
 
+    @staticmethod
+    def _is_waf_page(text):
+        return "waf_zw_verify" in text or "WZWS_CONFIRM_PREFIX_LABEL" in text
+
+    @staticmethod
+    def _parse_waf(text):
+        """解析创宇盾挑战页的 (LZ, LJ, LE, 动态接口, 原目标路径)。
+
+        当前页面形态：wzwsquestion='..',wzwsfactor='..',base64_chars='..',
+        dynamicapi='/waf_zw_verify',dynamicurl='/home.php?mod=task'。
+        同时保留旧版 LZ/LJ/LE 正则作为兜底。
+        """
+        mq = re.search(r"wzwsquestion\s*=\s*'([^']+)'", text)
+        mf = re.search(r"wzwsfactor\s*=\s*'([^']*)'", text)
+        mb = re.search(r"base64_chars\s*=\s*'([^']+)'", text)
+        if mq and mf and mb:
+            LZ, LJ, LE = mq.group(1), mf.group(1), mb.group(1)
+        else:
+            old = re.match(r".*='([0-9]{4,})'.*='([0-9]{4,})'.*", text, re.S)
+            old_b = re.match(r".*='([a-zA-Z0-9/+]{40,})'.*", text, re.S)
+            if not (old and old_b):
+                raise RuntimeError("没找到 WAF 特征数字（页面结构可能已变化）")
+            LZ, LJ, LE = old.group(1), old.group(2), old_b.group(1)
+        if not (LZ.isdigit() and LJ.isdigit()):
+            raise RuntimeError("WAF 特征数字格式异常（页面可能已变化）")
+        ma = re.search(r"dynamicapi\s*=\s*'([^']+)'", text)
+        mu = re.search(r"dynamicurl\s*=\s*'([^']+)'", text)
+        api = ma.group(1) if ma else "/waf_zw_verify"
+        target = mu.group(1) if mu else None
+        return LZ, LJ, LE, api, target
+
     def solve_waf(self, url):
-        """抓 WAF 挑战页 -> 提取特征 -> execjs 算签名 -> POST 验证。"""
-        text = self._get(url).text
-        LOG.debug("WAF 页面片段: %s", text[:600])
+        """过创宇盾 WAF：抓挑战页 -> execjs 算签名 -> POST 验证 -> 重新请求目标地址。
 
-        m = re.match(r".*='([0-9]{4,})'.*='([0-9]{4,})'.*", text, re.S)
-        if not m:
-            raise RuntimeError("没找到 WAF 特征数字（页面结构可能已变化）")
-        LOG.info("特征数字: %s / %s", m.group(1), m.group(2))
+        注意：验证接口返回 200 "ok" 只代表 WAF 放行并换发 wzws_sid，
+        真正执行签到必须再请求一次原目标地址（浏览器里是验证后 location=dynamicurl）。
+        """
+        headers = dict(HEADERS)
+        headers["Referer"] = SITE_URL
+        resp = self._get(url, headers=headers)
+        if not self._is_waf_page(resp.text):
+            # 未触发 WAF，直接返回目标页面
+            return resp
 
-        m2 = re.match(r".*='([a-zA-Z0-9/+]{40,})'.*", text, re.S)
-        if not m2:
-            raise RuntimeError("没找到 WAF 加密特征")
-        LOG.info("加密特征长度: %d", len(m2.group(1)))
+        text = resp.text
+        LZ, LJ, LE, api, target = self._parse_waf(text)
+        LOG.info("特征数字: %s / %s", LZ, LJ)
+        LOG.info("加密特征长度: %d", len(LE))
 
-        js = (
-            f"var LZ='{m.group(1)}',LJ='{m.group(2)}',LE='{m2.group(1)}';"
-            + self.js_source
-        )
+        js = f"var LZ='{LZ}',LJ='{LJ}',LE='{LE}';" + self.js_source
         payload = execjs.compile(js).call("getData")
         LOG.info("签名长度: %d", len(str(payload)))
 
-        resp = self._post(WAF_VERIFY_URL, payload)
-        LOG.info("WAF 验证响应: %s %s", resp.status_code, resp.text[:200])
+        verify_url = urljoin(SITE_URL, api)
+        verify_headers = dict(HEADERS)
+        verify_headers["Referer"] = url
+        verify_headers["Origin"] = SITE_URL.rstrip("/")
+        verify_headers["Content-Type"] = "text/plain;charset=UTF-8"
+        verify_headers["Accept"] = "*/*"
+        verify_headers["Sec-Fetch-Mode"] = "cors"
+        verify_headers["Sec-Fetch-Dest"] = "empty"
+        verify_headers["Sec-Fetch-Site"] = "same-origin"
+        verify_headers.pop("Sec-Fetch-User", None)
+        verify_headers.pop("Upgrade-Insecure-Requests", None)
+        rv = self._post(verify_url, payload, headers=verify_headers)
+        body = rv.text.strip()
+        LOG.info("WAF 验证响应: %s %s", rv.status_code, body[:200])
+        if rv.status_code != 200 or body.lower() != "ok":
+            raise RuntimeError(f"WAF 验证未通过: HTTP {rv.status_code} {body[:100]}")
+
+        # 关键步骤：带上新签发的 wzws_sid 重新请求目标地址，让签到真正生效
+        resp2 = self._get(url, headers=headers)
+        if self._is_waf_page(resp2.text):
+            raise RuntimeError("WAF 验证后重新请求仍被拦截（wzws_sid 未生效）")
+        LOG.info("已重新请求目标地址: HTTP %s, 长度 %d", resp2.status_code, len(resp2.text))
+        return resp2
+
+    def _apply_message(self, body):
+        """从任务申请结果页提取可读提示（Discuz 任务提示）。"""
+        soup = BeautifulSoup(body, "html.parser")
+        text = " ".join(soup.get_text(" ").split())
+        for kw in (
+            "您已经签到了", "本期您已申请过此任务", "签到成功", "任务已完成",
+            "您需要先登录", "您还没有登录", "抱歉，您没有权限", "签到失败",
+        ):
+            idx = text.find(kw)
+            if idx >= 0:
+                return text[idx:idx + 60]
+        return text[:120]
 
     @staticmethod
     def find_sign_entry(soup):
@@ -237,12 +302,18 @@ class Checker:
             self.failed = True
             return False
 
+        target = urljoin(SITE_URL, href)
+        LOG.info("签到入口: %s", target)
         try:
-            self.solve_waf(urljoin(SITE_URL, href))
+            resp = self.solve_waf(target)
         except Exception as exc:  # noqa: BLE001 - 签到失败要记录并继续输出汇总
             self.say(f"签到失败: {type(exc).__name__}: {exc}")
             self.failed = True
             return False
+
+        apply_msg = self._apply_message(resp.text)
+        if apply_msg:
+            LOG.info("任务响应: %s", apply_msg)
 
         # 一次复查，替代原脚本的 home(True) 递归
         soup2 = BeautifulSoup(self._get(SITE_URL).text, "html.parser")
@@ -250,7 +321,18 @@ class Checker:
         if src2 and src2.endswith("wbs.png"):
             self.say("签到成功（复查: 已签到）")
             return True
-        self.say("签到后复查未显示已签到，请手动确认")
+
+        # 复查未变但任务页明确提示已签到/已申请，按成功处理（避免重复触发失败推送）
+        if any(k in apply_msg for k in ("您已经签到了", "本期您已申请过此任务", "签到成功", "任务已完成")):
+            self.say(f"签到成功（任务响应: {apply_msg}）")
+            return True
+
+        if any(k in apply_msg for k in ("需要先登录", "还没有登录")):
+            self.say(f"登录失效（任务响应: {apply_msg}），请更新 HTVC_2132_AUTH / HTVC_2132_SALTKEY")
+            self.failed = True
+            return False
+
+        self.say(f"签到后复查未显示已签到，请手动确认（任务响应: {apply_msg or '空'}）")
         self.failed = True
         return False
 
